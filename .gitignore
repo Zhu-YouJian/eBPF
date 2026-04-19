@@ -2,6 +2,8 @@ build/
 .venv/
 cmake_output.txt
 cmake_log.txt
+__pycache__/
+*.pyc
 *.obj
 *.exe
 *.lib
