@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package sagedb;
+
+option java_package = "com.sagedb.grpc";
+
+service SageDB {
+    rpc GetEngineStats(Empty) returns (EngineStats) {}
+    rpc SetEngineParams(EngineParams) returns (StatusResponse) {}
+    rpc GetIOMetrics(Empty) returns (IOMetrics) {}
+    rpc RegisterAgent(AgentInfo) returns (StatusResponse) {}
+    rpc StreamMetrics(Empty) returns (stream IOMetrics) {}
+}
+
+message Empty {}
+
+message EngineStats {
+    uint64 memtable_size = 1;
+    uint32 l0_file_count = 2;
+    repeated uint64 level_sizes = 3;
+    double block_cache_hit_ratio = 4;
+    uint64 total_data_size = 5;
+    uint64 write_buffer_size = 6;
+    uint64 block_cache_size = 7;
+    uint32 compaction_trigger = 8;
+    uint32 active_memtable_count = 9;
+    uint32 pending_compactions = 10;
+}
+
+message EngineParams {
+    uint64 write_buffer_size = 1;
+    uint64 block_cache_size = 2;
+    uint32 compaction_trigger = 3;
+}
+
+message IOMetrics {
+    uint64 read_iops = 1;
+    uint64 write_iops = 2;
+    uint64 read_throughput = 3;
+    uint64 write_throughput = 4;
+    double read_latency_p50 = 5;
+    double read_latency_p90 = 6;
+    double read_latency_p99 = 7;
+    double write_latency_p50 = 8;
+    double write_latency_p90 = 9;
+    double write_latency_p99 = 10;
+    double sequential_ratio = 11;
+}
+
+message StatusResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message AgentInfo {
+    string agent_id = 1;
+    string model_version = 2;
+    string strategy = 3;
+}
