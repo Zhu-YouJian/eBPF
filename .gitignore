@@ -1,6 +1,7 @@
 build/
 .venv/
 cmake_output.txt
+cmake_log.txt
 *.obj
 *.exe
 *.lib

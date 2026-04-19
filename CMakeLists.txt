@@ -16,6 +16,10 @@ option(BUILD_EBPF "Build eBPF observer" OFF)
 
 add_subdirectory(engine)
 
+if(BUILD_EBPF)
+    add_subdirectory(observer)
+endif()
+
 if(BUILD_GRPC)
     add_subdirectory(grpc)
 endif()
