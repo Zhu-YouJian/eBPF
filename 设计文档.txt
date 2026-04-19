@@ -1,0 +1,805 @@
+# 基于eBPF与强化学习的云原生数据库智能自适应存储引擎
+## 设计文档 v1.1
+
+---
+
+**文档状态**：修订版（RL改为离线学习）  
+**最后更新**：2026年3月14日
+**项目代号**：SageDB-Lite（智存）
+
+---
+
+## 目录
+
+1. [项目概述](#1-项目概述)
+2. [系统架构](#2-系统架构)
+3. [模块一：LSM-Tree存储引擎核心](#3-模块一lsm-tree存储引擎核心)
+4. [模块二：基于eBPF的I/O观测器](#4-模块二基于ebpf的io观测器)
+5. [模块三：强化学习自适应调优器](#5-模块三强化学习自适应调优器)
+6. [接口设计与数据流](#6-接口设计与数据流)
+7. [实验设计与评估方案](#7-实验设计与评估方案)
+8. [开发计划与里程碑](#8-开发计划与里程碑)
+9. [风险与应对策略](#9-风险与应对策略)
+10. [附录：技术选型说明](#10-附录技术选型说明)
+
+---
+
+## 1. 项目概述
+
+### 1.1 背景与动机
+
+现代云原生环境下的数据库面临高度动态和多样化的负载模式。传统的存储引擎（如基于LSM-Tree的RocksDB）采用静态配置的Compaction策略、缓存大小等参数，难以在所有场景下达到最优性能。同时，系统管理员缺乏对内核I/O行为的细粒度、低开销的可见性，导致调优往往依赖经验和试错。
+
+本项目旨在探索**AI for Systems**的前沿方向，构建一个**能够自我观察、自我优化的智能存储引擎**，通过eBPF实现内核态的零侵扰观测，并利用强化学习实现参数的自适应调整。
+
+### 1.2 项目目标
+
+1. **核心引擎**：实现一个完整的、可工作的LSM-Tree存储引擎，支持基本的KV操作。
+2. **观测能力**：基于eBPF构建低开销的I/O监控系统，实时采集关键性能指标。
+3. **智能决策**：基于离线强化学习训练优化策略，实现参数的自适应调整。
+4. **量化验证**：通过标准测试基准，证明自适应策略在混合负载下优于静态配置。
+
+### 1.3 核心创新点
+
+- **零侵扰观测**：利用eBPF技术，在不修改应用代码和内核的情况下，获取内核I/O路径的第一手数据。
+- **状态-动作空间设计**：提出一套新颖的、结合系统内部状态与外部负载特征的状态表示，以及有意义的调优动作集合。
+- **离线学习稳定性**：采用离线强化学习训练策略，确保生产环境中的决策稳定性和安全性。
+
+---
+
+## 2. 系统架构
+
+### 2.1 整体架构图
+
+```
++-----------------------------------------------------------------------------------+
+|                             客户端应用 (Client)                                    |
++----------------------------------------^------------------------------------------+
+                                         | (KV API: Put/Get/Delete/Scan)
+                                         v
++----------------------------------------+------------------------------------------+
+|                            SageDB-Lite 服务进程                                    |
+|                                                                                    |
+|  +------------------------------+       +---------------------------------------+  |
+|  |      KV接口层 (API Layer)     |<----->|     强化学习代理 (RL Agent)            |  |
+|  |   - 请求解析与路由             |       |   - 状态编码 (State Encoder)          |  |
+|  |   - 批处理支持                |       |   - 动作选择 (Action Selector)        |  |
+|  |                              |       |   - 奖励计算 (Reward Calculator)      |  |
+|  +--------------^---------------+       +-----------------^---------------------+  |
+|                 |                                             |                     |
+|                 | (操作转发)                                   | (动作下发: 参数调整)  |
+|                 |                                             |                     |
+|  +--------------v---------------------------------------------v------------------+  |
+|  |                        LSM-Tree 存储引擎                                        |  |
+|  |                                                                                |  |
+|  |  +----------------+    +----------------+    +----------------+              |  |
+|  |  |   MemTable     |    |  Immutable     |    |   SSTable      |              |  |
+|  |  |   (SkipList)   |--->|  MemTable      |--->|   (Level 0..N) |              |  |
+|  |  +----------------+    +----------------+    +-------+--------+              |  |
+|  |                                                     ^                          |  |
+|  |  +----------------+    +----------------+          |                          |  |
+|  |  |   WAL          |    |  Compaction    |----------+                          |  |
+|  |  |   (Write-Ahead |    |   Scheduler    |   (管理SSTable层级)                 |  |
+|  |  |    Log)        |    +----------------+                                     |  |
+|  |  +----------------+                                                           |  |
+|  +--------------------------------^-----------------------------------------------+  |
+|                                   |                                                   
+|                                   | (通过eBPF Map共享数据)                             
+|  +-------------------------------v------------------------------------------------+  |
+|  |                     eBPF I/O 观测器 (用户态管理)                                 |  |
+|  |   - eBPF程序加载/卸载           |   - 性能数据聚合与导出                             |  |
+|  |   - Ring Buffer/Map管理        |   - 指标计算（延迟分位数、吞吐量）                 |  |
+|  +-------------------------------^------------------------------------------------+  |
+|                                   |                                                   
+|                                   | (perf_event_open, bpf())                          
+|                                   |                                                   
+|  +-------------------------------v------------------------------------------------+  |
+|  |                           Linux 内核                                             |  |
+|  |  +-------------------------------------------------------+                      |  |
+|  |  | eBPF 内核态程序 (kprobes/tracepoints)                 |                      |  |
+|  |  |   - block: block_rq_issue, block_rq_complete         |                      |  |
+|  |  |   - file system: vfs_read, vfs_write, vfs_fsync      |                      |  |
+|  |  |   - 数据聚合与Perf事件输出                             |                      |  |
+|  |  +-------------------------------------------------------+                      |  |
+|  |                           |                                                       |
+|  |                           v                                                       |
+|  |  +-------------------------------------------------------+                      |  |
+|  |  |                  块设备层/文件系统层                    |                      |  |
+|  |  +-------------------------------------------------------+                      |  |
+|  +-----------------------------------------------------------------------------------+  
+```
+
+### 2.2 核心模块职责
+
+| 模块 | 职责 | 关键技术 |
+|------|------|----------|
+| **存储引擎** | 提供核心KV存储功能，维护数据结构和磁盘布局 | C++17, SkipList, SSTable, Crush |
+| **eBPF观测器** | 采集内核I/O事件，计算性能指标 | C (eBPF), Libbpf, Ring Buffer |
+| **RL Agent** | 状态感知、决策、奖励计算 | Python/PyTorch, DQN/PPO, gRPC |
+| **协调层** | 模块间通信，动作执行，数据同步 | C++ gRPC,共享内存, 回调机制 |
+
+---
+
+## 3. 模块一：LSM-Tree存储引擎核心
+
+### 3.1 设计目标
+
+- **功能性**：支持Put(key, value), Get(key), Delete(key), Scan(start_key, end_key)
+- **持久性**：通过WAL保证数据在崩溃后不丢失
+- **正确性**：实现快照隔离级别（通过MVCC或简单的版本控制）
+- **可观测性**：暴露内部状态接口（如MemTable大小、SSTable层级、Compaction状态）
+
+### 3.2 数据结构设计
+
+#### 3.2.1 MemTable
+
+- **结构**：跳表（SkipList）
+  - **为什么是跳表**：相比平衡树，实现简单，无锁并发友好，范围查询性能好
+  - **实现细节**：每个节点包含`key`, `value`, `sequence_number`, `type`（Put/Delete）
+- **阈值**：当MemTable大小达到`write_buffer_size`（默认64MB）时，转为Immutable MemTable
+
+#### 3.2.2 WAL (Write-Ahead Log)
+
+- **格式**：二进制日志，每条记录格式为：
+  ```
+  | CRC32 (4B) | 长度 (2B) | SeqNum (8B) | Key长度 (2B) | Value长度 (4B) | Key | Value |
+  ```
+- **刷盘策略**：可配置（每次写同步、每秒同步、批量同步）
+- **恢复流程**：启动时扫描WAL，重建MemTable
+
+#### 3.2.3 SSTable (Sorted String Table)
+
+- **文件格式**：
+  ```
+  +----------------+----------------+----------------+----------------+
+  |  数据块 1       |  数据块 2       |  ...           |  数据块 N       |
+  +----------------+----------------+----------------+----------------+
+  |  索引块         |  布隆过滤器块     |  元数据块 (Footer)               |
+  +----------------+----------------+----------------+----------------+
+  ```
+  - **数据块**：默认16KB，存储有序的KV对，支持块压缩（Snappy/Zstd）
+  - **索引块**：每个数据块的最后一条key及其offset
+  - **布隆过滤器**：每个SSTable一个，用于快速判断key是否可能不存在
+  - **Footer**：指向索引块和布隆过滤器块的指针
+
+#### 3.2.4 Compaction策略：Leveled Compaction
+
+- **层级结构**：
+  - Level 0：由Immutable MemTable直接生成的SSTable，文件间可能有key范围重叠
+  - Level 1..N：每个层级内SSTable的key范围不重叠，总大小呈倍数增长（如10倍）
+- **触发条件**：
+  - Level 0文件数超过`level0_file_num_compaction_trigger`（默认4）
+  - Level i总大小超过`max_bytes_for_level[i]`
+- **选择策略**：选择与下一层重叠度最高的文件进行合并
+- **实现要点**：
+  - 多路归并（Multi-way merge）
+  - 删除过期的数据（被标记删除或版本过旧）
+  - 生成新的SSTable并更新Manifest
+
+### 3.3 核心流程
+
+#### 3.3.1 Put操作
+1. 追加日志到WAL
+2. 写入MemTable（SkipList）
+3. 返回成功
+4. （后台）当MemTable满时，切换为Immutable，创建新MemTable
+5. （后台）将Immutable刷盘为Level 0 SSTable
+
+#### 3.3.2 Get操作
+1. 从最新的MemTable查找
+2. 若未找到，从Immutable MemTable查找
+3. 若未找到，从Level 0 SSTable依次查找（所有文件）
+4. 若未找到，从Level 1..N按层级查找（每层最多一个文件，通过索引确定）
+5. 返回value或NotFound
+
+#### 3.3.3 内存管理
+- **缓存**：实现Block Cache（LRU策略），缓存最近访问的SSTable数据块
+- **文件句柄缓存**：限制同时打开的文件数
+
+### 3.4 可调参数（供RL Agent调整）
+
+| 参数名 | 类型 | 范围 | 说明 |
+|--------|------|------|------|
+| `write_buffer_size` | 整数 | 4MB - 256MB | MemTable大小阈值 |
+| `level0_file_num_compaction_trigger` | 整数 | 2 - 8 | 触发L0 Compaction的文件数 |
+| `max_bytes_for_level_base` | 整数 | 64MB - 1GB | Level 1的目标大小 |
+| `block_size` | 整数 | 4KB - 64KB | SSTable数据块大小 |
+| `bloom_bits_per_key` | 整数 | 5 - 20 | 布隆过滤器位数/key |
+| `compaction_threads` | 整数 | 1 - 4 | 并发Compaction线程数 |
+
+---
+
+## 4. 模块二：基于eBPF的I/O观测器
+
+### 4.1 设计目标
+
+- **低开销**：在100K ops/s的负载下，CPU开销<5%
+- **实时性**：数据延迟<100ms
+- **丰富性**：采集多种I/O相关指标
+- **零侵扰**：不修改应用和内核代码
+
+### 4.2 eBPF内核态程序设计
+
+#### 4.2.1 探针点选择
+
+| 探针点 | 类型 | 采集信息 |
+|--------|------|----------|
+| `vfs_read` / `vfs_write` | kprobe | 进程PID、文件名、操作类型、大小 |
+| `block_rq_issue` | tracepoint | 设备号、扇区、请求大小、读写类型 |
+| `block_rq_complete` | tracepoint | 请求延迟、错误码 |
+| `wake_up_new_task` | kprobe | I/O等待进程唤醒延迟 |
+
+#### 4.2.2 数据结构
+
+```c
+// 进程级I/O统计 (per-PID)
+struct io_stats {
+    u64 read_bytes;
+    u64 write_bytes;
+    u64 read_ops;
+    u64 write_ops;
+    u64 total_latency_ns;  // 累加，用于计算平均
+    u64 max_latency_ns;
+};
+
+// 设备级请求延迟直方图
+struct latency_hist {
+    u64 buckets[16];  // 指数分布: 0-1us, 1-2us, 2-4us, 4-8us, ...
+};
+
+// eBPF Maps
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, u32);      // PID
+    __type(value, struct io_stats);
+} process_io_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 128);
+    __type(key, u32);      // 设备号
+    __type(value, struct latency_hist);
+} device_latency_map SEC(".maps");
+
+// Perf事件输出（用于高频率事件）
+struct {
+    __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+    __uint(key_size, sizeof(u32));
+    __uint(value_size, sizeof(u32));
+} events SEC(".maps");
+```
+
+#### 4.2.3 核心处理逻辑
+
+```c
+// block_rq_issue 探针
+SEC("tracepoint/block/block_rq_issue")
+int trace_block_rq_issue(struct trace_event_raw_block_rq *ctx)
+{
+    u32 dev = ctx->dev;
+    u64 ts = bpf_ktime_get_ns();
+    
+    // 存储请求开始时间
+    bpf_map_update_elem(&request_start, &dev, &ts, BPF_ANY);
+    
+    // 更新设备级请求计数
+    struct latency_hist *hist = bpf_map_lookup_elem(&device_latency_map, &dev);
+    if (hist) {
+        // 原子更新请求大小分布（略）
+    }
+    
+    return 0;
+}
+
+// block_rq_complete 探针
+SEC("tracepoint/block/block_rq_complete")
+int trace_block_rq_complete(struct trace_event_raw_block_rq *ctx)
+{
+    u32 dev = ctx->dev;
+    u64 *start_ts = bpf_map_lookup_elem(&request_start, &dev);
+    if (!start_ts)
+        return 0;
+    
+    u64 now = bpf_ktime_get_ns();
+    u64 latency = now - *start_ts;
+    
+    // 更新延迟直方图
+    struct latency_hist *hist = bpf_map_lookup_elem(&device_latency_map, &dev);
+    if (hist) {
+        // 计算bucket索引（log2 scaling）
+        int bucket = min(15, (int)(log2(latency / 1000) + 1));
+        if (bucket >= 0) {
+            __sync_fetch_and_add(&hist->buckets[bucket], 1);
+        }
+    }
+    
+    bpf_map_delete_elem(&request_start, &dev);
+    return 0;
+}
+```
+
+### 4.3 用户态管理程序
+
+#### 4.3.1 核心功能
+
+1. **eBPF生命周期管理**：加载、验证、附加、卸载程序
+2. **数据采集**：定期从eBPF Maps读取数据
+3. **指标计算**：将原始数据转换为有意义的指标
+4. **数据导出**：通过共享内存或gRPC提供给RL Agent
+
+#### 4.3.2 指标定义
+
+| 指标 | 计算方式 | 含义 |
+|------|----------|------|
+| `read_iops` | 单位时间内read_ops增量 | 读IOPS |
+| `write_iops` | 单位时间内write_ops增量 | 写IOPS |
+| `read_throughput` | 单位时间内read_bytes增量 | 读吞吐量 |
+| `write_throughput` | 单位时间内write_bytes增量 | 写吞吐量 |
+| `read_latency_p50/p90/p99` | 从延迟直方图计算分位数 | 读延迟分布 |
+| `write_latency_p50/p90/p99` | 从延迟直方图计算分位数 | 写延迟分布 |
+| `io_wait_time` | 进程被调度延迟 | I/O等待时间 |
+| `sequential_ratio` | 根据扇区连续性判断 | 顺序/随机访问比例 |
+
+### 4.4 性能优化
+
+- **批量读取**：用户态程序周期性（如每秒）批量读取Map数据
+- **自适应采样**：高负载时降低采样率，保证低开销
+- **Ring Buffer vs Map**：高频率事件用Perf Ring Buffer，聚合数据用Map
+
+---
+
+## 5. 模块三：强化学习自适应调优器
+
+### 5.1 设计目标
+
+- **离线学习**：基于历史数据训练优化策略，部署静态策略模型
+- **快速适应**：对负载变化能在分钟级内做出反应（通过预训练模型）
+- **稳定性**：避免参数抖动导致性能波动（离线训练确保策略稳定）
+- **可解释性**：决策过程可追溯，训练过程可复现
+
+### 5.2 RL问题形式化
+
+#### 5.2.1 状态空间 (State)
+
+状态向量包含以下维度：
+
+| 维度 | 来源 | 归一化 | 说明 |
+|------|------|--------|------|
+| `read_iops_avg` | eBPF | Min-Max | 过去10秒平均读IOPS |
+| `write_iops_avg` | eBPF | Min-Max | 过去10秒平均写IOPS |
+| `read_latency_p99` | eBPF | Log归一化 | 读延迟P99 |
+| `write_latency_p99` | eBPF | Log归一化 | 写延迟P99 |
+| `read_write_ratio` | eBPF | [0,1] | 读操作比例 |
+| `sequential_ratio` | eBPF | [0,1] | 顺序访问比例 |
+| `memtable_size` | 引擎 | [0,1] | 当前MemTable使用率 |
+| `l0_file_count` | 引擎 | [0,1] | L0文件数/阈值 |
+| `compaction_pending_bytes` | 引擎 | [0,1] | 等待Compaction的数据量 |
+| `block_cache_hit_ratio` | 引擎 | [0,1] | 缓存命中率 |
+| `total_size_gb` | 引擎 | Log归一化 | 数据总量 |
+
+**状态向量维度**：N=11
+
+#### 5.2.2 动作空间 (Action)
+
+离散动作空间，每个动作对应一组参数调整指令：
+
+| 动作ID | 描述 | `write_buffer_size` | `level0_trigger` | `compaction_threads` | `block_size` |
+|--------|------|---------------------|-------------------|----------------------|---------------|
+| 0 | 保持当前 | 不变 | 不变 | 不变 | 不变 |
+| 1 | 偏向写优化 | +25% | +2 | +1 | -50% |
+| 2 | 偏向读优化 | -25% | -1 | -1 | +100% |
+| 3 | 降低延迟 | -10% | +1 | +1 | -25% |
+| 4 | 提高吞吐 | +50% | +1 | +2 | +50% |
+| 5 | 节省内存 | -50% | -2 | -1 | -25% |
+| 6 | 激进压缩 | +25% | +2 | +2 | +25% |
+| 7 | 保守压缩 | -25% | -1 | -1 | -25% |
+
+**动作空间大小**：8
+
+#### 5.2.3 奖励函数 (Reward)
+
+奖励函数综合考量性能、资源消耗和稳定性：
+
+```
+R = w1 * R_perf + w2 * R_resource - w3 * R_instability
+
+R_perf = α * (1 / (1 + read_latency_p99)) + 
+         β * (1 / (1 + write_latency_p99)) + 
+         γ * (read_throughput + write_throughput) / max_throughput
+
+R_resource = δ * (1 - mem_usage) + ε * (1 - cpu_usage)
+
+R_instability = ζ * |Δ参数| + η * |Δ延迟|
+```
+
+权重可调节，初步设定：
+- α=0.3, β=0.3, γ=0.4
+- δ=0.5, ε=0.5
+- ζ=0.1, η=0.2
+
+### 5.3 算法选择：PPO (Proximal Policy Optimization)
+
+**为什么选择PPO**：
+- **稳定性高**：通过clip机制防止策略更新过大
+- **样本效率**：相对DQN更适合连续/离散混合空间
+- **实现成熟**：有大量开源实现可参考
+- **离线训练**：适合基于历史数据的批量训练模式
+
+#### 5.3.1 网络架构
+
+```
+状态输入 (11维)
+    |
+    v
+[全连接层: 64, ReLU]
+    |
+    v
+[全连接层: 128, ReLU]
+    |
+    +----------------+----------------+
+    |                                 |
+    v                                 v
+[全连接层: 32]                     [全连接层: 32]
+    |                                 |
+    v                                 v
+Actor输出 (8维, Softmax)          Critic输出 (1维)
+(动作概率分布)                    (状态价值V(s))
+```
+
+#### 5.3.2 训练流程（离线模式）
+
+1. **数据收集阶段**：
+   - 运行存储引擎，收集不同负载下的状态-动作-奖励数据
+   - 使用eBPF观测器记录详细性能指标
+   - 构建高质量的训练数据集
+
+2. **离线训练阶段**：
+   - 使用收集的数据训练PPO模型
+   - 计算优势：使用GAE (Generalized Advantage Estimation)
+   - PPO更新：
+     - Actor损失：`-E[ min(ratio * A, clip(ratio, 1-ε, 1+ε) * A) ]`
+     - Critic损失：`MSE(V(s), return)`
+   - 交叉验证，选择最优模型
+
+3. **模型部署阶段**：
+   - 将训练好的模型部署为推理服务
+   - 模型接收实时状态，输出调优动作
+   - 支持A/B测试，对比不同策略效果
+
+4. **迭代优化阶段**：
+   - 定期收集新数据，重新训练模型
+   - 支持模型版本管理和回滚
+
+### 5.4 与存储引擎的集成
+
+#### 5.4.1 集成方式
+
+由于RL Agent通常用Python开发，而存储引擎是C++，需要跨语言通信：
+
+**选项A：gRPC（推荐）**
+- 存储引擎作为gRPC服务端，暴露状态查询和参数设置接口
+- RL Agent作为客户端，定时拉取状态，下发动作
+- **优点**：解耦，支持分布式部署
+- **缺点**：有一定延迟开销
+
+**选项B：共享内存**
+- 使用Boost.Interprocess或mmap共享状态数组
+- 通过信号量同步
+- **优点**：零拷贝，低延迟
+- **缺点**：实现复杂，跨语言困难
+
+**选择**：初期使用gRPC，后期可优化为共享内存
+
+#### 5.4.2 离线学习优势
+
+采用离线学习模式相比在线学习有以下优势：
+
+1. **稳定性保障**：
+   - 模型在部署前经过充分测试和验证
+   - 避免在线学习中的探索性行为影响生产环境
+   - 策略稳定性高，不会产生参数震荡
+
+2. **安全性提升**：
+   - 训练过程与生产环境隔离
+   - 可以安全地尝试各种探索策略
+   - 支持完整的回归测试
+
+3. **可复现性**：
+   - 训练数据和过程可完整记录
+   - 模型版本管理清晰
+   - 实验结果可复现
+
+4. **资源效率**：
+   - 训练过程可批量进行，充分利用计算资源
+   - 推理阶段开销小，响应快
+
+#### 5.4.3 安全机制
+
+- **参数范围检查**：所有来自RL推理服务的动作必须经过边界检查
+- **平滑过渡**：参数变化不能超过`max_step_change`比例
+- **模型版本管理**：支持多版本模型共存和快速回滚
+- **A/B测试**：支持新旧策略对比，确保新策略优于旧策略
+- **降级策略**：RL推理服务异常时，自动回退到默认静态策略
+
+---
+
+## 6. 接口设计与数据流
+
+### 6.1 模块间接口
+
+#### 6.1.1 存储引擎对外接口 (C++)
+
+```cpp
+// kv_engine.h
+class KVEngine {
+public:
+    // 基本操作
+    Status Put(const std::string& key, const std::string& value);
+    Status Get(const std::string& key, std::string* value);
+    Status Delete(const std::string& key);
+    Status Scan(const std::string& start, const std::string& limit, 
+                std::vector<std::pair<std::string, std::string>>* results);
+    
+    // 管理接口
+    void SetOption(const std::string& name, const std::string& value);
+    EngineStats GetStats();  // 返回引擎内部状态
+    
+    // 生命周期
+    Status Open(const std::string& db_path);
+    Status Close();
+};
+
+// engine_stats.proto (gRPC定义)
+message EngineStats {
+    uint64 memtable_size = 1;
+    uint32 l0_file_count = 2;
+    repeated uint64 level_sizes = 3;
+    double block_cache_hit_ratio = 4;
+    uint64 total_data_size = 5;
+    // ...
+}
+```
+
+#### 6.1.2 eBPF观测器接口 (C)
+
+```c
+// observer.h
+typedef struct {
+    uint64_t read_iops;
+    uint64_t write_iops;
+    uint64_t read_bw;      // bytes/s
+    uint64_t write_bw;      // bytes/s
+    double read_latency_p50; // us
+    double read_latency_p90;
+    double read_latency_p99;
+    double write_latency_p50;
+    double write_latency_p90;
+    double write_latency_p99;
+    double sequential_ratio;
+    // ...
+} IOMetrics;
+
+// 初始化观测器
+int observer_init(void);
+
+// 获取当前指标
+int observer_get_metrics(IOMetrics* metrics);
+
+// 启动/停止采集
+int observer_start(void);
+int observer_stop(void);
+
+// 清理资源
+void observer_cleanup(void);
+```
+
+#### 6.1.3 RL Agent接口 (Python/gRPC)
+
+```protobuf
+// sage_db.proto
+service SageDB {
+    // 引擎状态查询
+    rpc GetEngineStats(Empty) returns (EngineStats) {}
+    
+    // 设置引擎参数
+    rpc SetEngineParams(EngineParams) returns (Status) {}
+    
+    // 获取I/O指标
+    rpc GetIOMetrics(Empty) returns (IOMetrics) {}
+    
+    // RL Agent注册（推送策略更新）
+    rpc RegisterAgent(AgentInfo) returns (Status) {}
+}
+
+// RL Agent内部接口
+class RLAgent:
+    def __init__(self, state_dim, action_dim):
+        self.policy_network = self._build_network()
+        self.value_network = self._build_value_network()
+        self.optimizer = Adam(lr=3e-4)
+        
+    def select_action(self, state):
+        # 根据当前策略选择动作
+        action_probs = self.policy_network(state)
+        action = torch.multinomial(action_probs, 1)
+        return action, action_probs[action].log()
+    
+    def update(self, trajectories):
+        # PPO更新逻辑
+        # ...
+    
+    def push_policy(self, engine_stub):
+        # 将新策略参数推送到引擎端推理服务
+        # ...
+```
+
+### 6.2 数据流时序图
+
+```
+┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
+│ Client  │    │ Engine  │    │ eBPF    │    │ RL Agent│    │ Kernel  │
+└────┬────┘    └────┬────┘    └────┬────┘    └────┬────┘    └────┬────┘
+     │              │               │               │               │
+     │ Put(k,v)     │               │               │               │
+     │------------->│               │               │               │
+     │              │ Write WAL     │               │               │
+     │              │-------------->│               │               │
+     │              │               │ block_rq_issue│               │
+     │              │               │<--------------│               │
+     │              │               │               │               │
+     │              │ Write MemTable│               │               │
+     │              │----┐          │               │               │
+     │              │    │ (内存操作)│               │               │
+     │              │<---┘          │               │               │
+     │              │               │ block_rq_complete             │
+     │              │               │<--------------│               │
+     │              │ Ack           │               │               │
+     │<-------------│               │               │               │
+     │              │               │               │               │
+     │              │               │               │ 定时采集(1s)  │
+     │              │               │<--------------│               │
+     │              │               │ 读取eBPF Maps │               │
+     │              │               │-------------->│               │
+     │              │               │               │               │
+     │              │ GetStats()    │               │               │
+     │              │<--------------│               │               │
+     │              │               │               │               │
+     │              │ 返回Stats     │               │               │
+     │              │-------------->│               │               │
+     │              │               │               │               │
+     │              │               │               │ RL推理        │
+     │              │               │               │----┐          │
+     │              │               │               │    │ 选择动作 │
+     │              │               │               │<---┘          │
+     │              │ SetParams()   │               │               │
+     │              │<--------------│               │               │
+     │              │               │               │               │
+     │              │ 调整参数       │               │               │
+     │              │----┐          │               │               │
+     │              │    │ (如修改   │               │               │
+     │              │    │  Compaction)             │               │
+     │              │<---┘          │               │               │
+```
+
+---
+
+## 7. 实验设计与评估方案
+
+### 7.1 评估指标
+
+| 指标类别 | 具体指标 | 测量工具 |
+|----------|----------|----------|
+| **性能** | 吞吐量（ops/s）、延迟（P50/P90/P99） | YCSB, db_bench |
+| **资源** | CPU使用率、内存使用、磁盘I/O利用率 | perf, iostat, /proc |
+| **效率** | 写放大系数、读放大系数、空间放大 | 引擎内部统计 |
+| **自适应** | 负载变化响应时间、策略稳定性 | 自定义测试 |
+| **开销** | eBPF观测器CPU开销、RL推理延迟 | perf, 时间戳 |
+
+### 7.2 测试负载设计
+
+#### 7.2.1 单负载场景
+
+| 负载类型 | 描述 | 预期挑战 |
+|----------|------|----------|
+| **写密集** | 90% Put, 10% Get | 写放大、Compaction压力 |
+| **读密集** | 90% Get, 10% Put | 缓存效率、读放大 |
+| **扫描密集** | 50% Scan, 50% Put | 大范围I/O、内存带宽 |
+| **混合负载** | 50% Put, 50% Get | 平衡读写 |
+| **热点访问** | 80%请求访问20%的key | 缓存策略 |
+| **随机访问** | 99%随机读写 | 索引效率、磁盘I/O |
+
+#### 7.2.2 动态负载场景
+
+**场景A：突发写入**
+- 0-5分钟：空闲
+- 5-10分钟：100% Put @ 10K ops/s
+- 10-15分钟：空闲
+- 预期：RL Agent应提前准备Compaction资源
+
+**场景B：负载切换**
+- 0-10分钟：写密集
+- 10-20分钟：读密集
+- 20-30分钟：混合
+- 预期：RL Agent应快速识别负载变化并调整策略
+
+**场景C：周期性负载**
+- 模拟业务高峰期（如白天读多写少，夜间批量ETL写多读少）
+- 预期：RL Agent应学习周期性模式，提前预热
+
+### 7.3 对比基线
+
+| 基线 | 说明 | 对比维度 |
+|------|------|----------|
+| **静态配置A** | 写优化配置（大Buffer，激进Compaction） | 写性能 |
+| **静态配置B** | 读优化配置（小Buffer，小Block，大Cache） | 读性能 |
+| **静态配置C** | 平衡配置（RocksDB默认） | 综合性能 |
+| **RocksDB** | 工业级实现 | 绝对性能差距 |
+| **启发式调优** | 基于规则的简单自适应 | 智能程度 |
+
+### 7.4 实验矩阵
+
+| 实验ID | 负载 | RL Agent | eBPF | 测量指标 | 预期结论 |
+|--------|------|----------|------|----------|----------|
+| E1 | 写密集 | 关闭 | 开启 | 吞吐、延迟 | 验证基线 |
+| E2 | 写密集 | 开启 | 开启 | 吞吐、延迟 | RL优于静态写配置？ |
+| E3 | 读密集 | 开启 | 开启 | 吞吐、延迟 | RL优于静态读配置？ |
+| E4 | 混合 | 开启 | 开启 | 吞吐、延迟 | RL优于平衡配置？ |
+| E5 | 突发写 | 开启 | 开启 | 响应时间 | RL能否快速反应？ |
+| E6 | 负载切换 | 开启 | 开启 | 收敛时间 | RL适应速度 |
+| E7 | 所有负载 | 开启 | 关闭 | 性能 | eBPF开销分析 |
+| E8 | 所有负载 | 关闭 | 开启 | CPU | eBPF开销测量 |
+
+### 7.5 预期成果展示
+
+**图表1：吞吐量对比**
+```
+吞吐量 (ops/s)
+    ^
+    |    ██████  RL Agent
+    |    ████   静态写优化
+    |    █████   静态读优化
+    |    ███     RocksDB (写)
+    +------------------------> 时间
+         写密集   读密集   混合
+```
+
+**图表2：RL收敛过程**
+```
+奖励值
+    ^
+    |                        ******
+    |                     ***    **
+    |                  ***        *
+    |               ***            *
+    |            ***                *
+    |         ***                    *
+    |      ***                        *
+    |   ***                            *
+    +--------------------------------------> 训练轮次
+     0    10   20   30   40   50   60
+```
+
+**图表3：参数演化热力图**
+```
+参数值
+时间→
+write_buffer_size   ██░░▒▒▓▓██░░▒▒▓▓
+level0_trigger      ▒▒▓▓██░░▒▒▓▓██░░
+compaction_threads  ░░▒▒▓▓██░░▒▒▓▓██
+block_size          ▓▓██░░▒▒▓▓██░░▒▒
+                   低             高
+```
+
+---
+
+## 8. 开发计划与里程碑
+
+### 8.1 阶段划分
+
+| 阶段 | 时间 | 目标 | 产出物 |
+|------|------|------|--------|
+| **P0：基础存储引擎** | 4周 | 可工作的LSM-Tree引擎 | 代码、单元测试、简单Benchmark |
+| **P1：eBPF观测器** | 3周 | 实时I/O监控系统 | eBPF程序、用户态采集器、指标导出 |
+| **P2：RL Agent原型（离线）** | 4周 | 可训练的离线RL智能体 | Python RL代码、数据收集管道、训练框架 |
+| **P3：集成与部署** | 3周 | 端到端系统集成与模型部署 | 推理服务、A/B测试框架、性能评估 |

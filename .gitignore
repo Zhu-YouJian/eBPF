@@ -1,0 +1,9 @@
+build/
+.venv/
+cmake_output.txt
+*.obj
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.log
